@@ -15,18 +15,21 @@ List<String> extractPageParagraphs(PdfDocument document, int pageIndex) {
   final extractor = PdfTextExtractor(document);
 
   var layoutText = '';
-  var layoutFailed = false;
+  Object? layoutError;
+  StackTrace? layoutStack;
   try {
     layoutText = extractor.extractText(
       startPageIndex: pageIndex,
       endPageIndex: pageIndex,
       layoutText: true,
     );
-  } catch (_) {
-    layoutFailed = true;
+  } catch (e, st) {
+    layoutError = e;
+    layoutStack = st;
   }
 
   List<PdfLinePosition>? positions;
+  Object? linesError;
   try {
     positions = [
       for (final line in extractor.extractTextLines(
@@ -35,14 +38,16 @@ List<String> extractPageParagraphs(PdfDocument document, int pageIndex) {
       ))
         _toLinePosition(line),
     ];
-  } catch (_) {
+  } catch (e) {
+    linesError = e;
     // Paragraphs are then inferred from the text alone.
   }
 
   final combined = paragraphsFromPageText(layoutText, positions: positions);
   if (combined.isNotEmpty) return combined;
 
-  if (layoutFailed || layoutText.trim().isEmpty) {
+  Object? plainError;
+  if (layoutError != null || layoutText.trim().isEmpty) {
     try {
       final plainText = extractor.extractText(
         startPageIndex: pageIndex,
@@ -52,7 +57,15 @@ List<String> extractPageParagraphs(PdfDocument document, int pageIndex) {
       if (plainText.trim().isNotEmpty) {
         return paragraphsFromPageText(plainText, positions: positions);
       }
-    } catch (_) {}
+    } catch (e) {
+      plainError = e;
+    }
+  }
+
+  if (layoutError != null &&
+      plainError != null &&
+      (linesError != null || (positions?.isEmpty ?? true))) {
+    Error.throwWithStackTrace(layoutError, layoutStack!);
   }
 
   return combined;
@@ -60,7 +73,8 @@ List<String> extractPageParagraphs(PdfDocument document, int pageIndex) {
 
 PdfLinePosition _toLinePosition(TextLine line) {
   final bounds = line.bounds;
-  final height = bounds.height > 0 ? bounds.height : line.fontSize;
+  final rawHeight = bounds.height > 0 ? bounds.height : line.fontSize;
+  final height = rawHeight > 0 ? rawHeight : 12.0;
   return PdfLinePosition(
     text: joinLineWords(
       [
@@ -70,6 +84,7 @@ PdfLinePosition _toLinePosition(TextLine line) {
       height,
     ),
     left: bounds.left,
+    right: bounds.right,
     top: bounds.top,
     height: height,
   );

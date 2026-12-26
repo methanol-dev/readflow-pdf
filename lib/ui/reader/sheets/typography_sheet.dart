@@ -19,6 +19,9 @@ class TypographyBottomSheet extends StatelessWidget {
     return ValueListenableBuilder<ReaderSettings>(
       valueListenable: SettingsService.instance.settings,
       builder: (context, settings, _) {
+        final safeFontSize = settings.fontSize.clamp(12.0, 34.0);
+        final safeLineHeight = settings.lineHeightMultiplier.clamp(1.2, 2.6);
+
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
@@ -50,17 +53,17 @@ class TypographyBottomSheet extends StatelessWidget {
                     children: [
                       const Text('Cỡ chữ'),
                       Text(
-                        '${settings.fontSize.toInt()} pt',
+                        '${safeFontSize.toInt()} pt',
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                     ],
                   ),
                   Slider(
-                    value: settings.fontSize,
+                    value: safeFontSize,
                     min: 12.0,
                     max: 34.0,
                     divisions: 22,
-                    label: '${settings.fontSize.toInt()}',
+                    label: '${safeFontSize.toInt()}',
                     onChanged: (val) {
                       SettingsService.instance.update(settings.copyWith(fontSize: val));
                     },
@@ -72,17 +75,17 @@ class TypographyBottomSheet extends StatelessWidget {
                     children: [
                       const Text('Khoảng cách dòng'),
                       Text(
-                        '${settings.lineHeightMultiplier.toStringAsFixed(1)}x',
+                        '${safeLineHeight.toStringAsFixed(1)}x',
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                     ],
                   ),
                   Slider(
-                    value: settings.lineHeightMultiplier,
+                    value: safeLineHeight,
                     min: 1.2,
                     max: 2.6,
                     divisions: 14,
-                    label: settings.lineHeightMultiplier.toStringAsFixed(1),
+                    label: safeLineHeight.toStringAsFixed(1),
                     onChanged: (val) {
                       SettingsService.instance.update(settings.copyWith(lineHeightMultiplier: val));
                     },
@@ -93,6 +96,7 @@ class TypographyBottomSheet extends StatelessWidget {
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       for (final (family, label) in _fontLabels)
                         ChoiceChip(

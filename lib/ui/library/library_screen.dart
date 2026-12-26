@@ -19,6 +19,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   List<Book> _books = [];
   bool _isLoading = true;
   bool _isImporting = false;
+  String? _loadError;
 
   @override
   void initState() {
@@ -29,13 +30,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
   // The spinner is only shown for the first load; later refreshes swap the
   // list in place.
   Future<void> _loadBooks() async {
-    final books = await DatabaseHelper.instance.getBooks();
-    if (mounted) {
-      setState(() {
-        _books = books;
-        _isLoading = false;
-      });
+    try {
+      final books = await DatabaseHelper.instance.getBooks();
+      if (mounted) {
+        setState(() {
+          _books = books;
+          _isLoading = false;
+          _loadError = null;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _loadError = 'Không thể tải danh sách thư viện. Vui lòng thử lại.';
+        });
+      }
     }
+  }
+
+  Future<void> _deleteFileQuietly(String? path) async {
+    if (path == null) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
   }
 
   Future<Directory> _booksDirectory() async {
@@ -48,16 +69,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<Book?> _findExistingBook({
-    String? sourcePath,
     required String title,
     required int sizeBytes,
   }) async {
-    if (sourcePath != null) {
-      final existingByPath = await DatabaseHelper.instance.getBookByPath(sourcePath);
-      if (existingByPath != null && await File(existingByPath.filePath).exists()) {
-        return existingByPath;
-      }
-    }
     for (final book in _books) {
       if (book.title == title &&
           book.fileSizeBytes == sizeBytes &&
@@ -70,6 +84,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Future<void> _pickAndOpenPdf() async {
     if (_isImporting) return;
+    String? copiedDestPath;
+    var savedToDb = false;
+
     try {
       final files = await FilePicker.pickFiles(
         type: FileType.custom,
@@ -106,17 +123,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
         }
         sizeBytes = await sourceFile.length();
         final existingBook = await _findExistingBook(
-          sourcePath: sourcePath,
           title: title,
           sizeBytes: sizeBytes,
         );
         if (existingBook != null) {
-          _openReader(existingBook);
+          await _openReader(existingBook);
           return;
         }
         await sourceFile.copy(destPath);
+        copiedDestPath = destPath;
       } else {
         // Fallback when the platform picker only provides a content stream/URI.
+        copiedDestPath = destPath;
         final sink = File(destPath).openWrite();
         try {
           await sink.addStream(picked.readAsByteStream());
@@ -130,29 +148,44 @@ class _LibraryScreenState extends State<LibraryScreen> {
           sizeBytes: sizeBytes,
         );
         if (existingBook != null) {
-          await File(destPath).delete();
-          _openReader(existingBook);
+          await _deleteFileQuietly(copiedDestPath);
+          copiedDestPath = null;
+          await _openReader(existingBook);
           return;
         }
       }
 
       final pageCount = await PdfService.instance.getPageCount(destPath);
+      if (pageCount <= 0) {
+        await _deleteFileQuietly(copiedDestPath);
+        copiedDestPath = null;
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('File PDF bị lỗi hoặc không hợp lệ.')),
+          );
+        }
+        return;
+      }
 
       final newBook = Book(
         title: title,
         filePath: destPath,
-        pageCount: pageCount > 0 ? pageCount : 1,
+        pageCount: pageCount,
         lastReadPage: 0,
         lastReadTime: DateTime.now().millisecondsSinceEpoch,
         fileSizeBytes: sizeBytes,
       );
 
       final id = await DatabaseHelper.instance.insertBook(newBook);
+      savedToDb = true;
       final savedBook = newBook.copyWith(id: id);
 
       await _loadBooks();
-      _openReader(savedBook);
+      await _openReader(savedBook);
     } catch (e) {
+      if (!savedToDb) {
+        await _deleteFileQuietly(copiedDestPath);
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Lỗi khi mở file: $e')),
@@ -163,8 +196,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  void _openReader(Book book) async {
+  Future<void> _openReader(Book book) async {
     if (!mounted) return;
+    if (!await File(book.filePath).exists()) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Không tìm thấy file PDF của sách này trên thiết bị.'),
+          ),
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    if (_isImporting) setState(() => _isImporting = false);
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => ReaderScreen(book: book)),
@@ -187,16 +232,27 @@ class _LibraryScreenState extends State<LibraryScreen> {
             onPressed: () async {
               Navigator.pop(ctx);
               if (book.id != null) {
-                await DatabaseHelper.instance.deleteBook(book.id!);
-                // Delete our managed copy if it lives inside app books storage.
                 try {
-                  final booksDir = await _booksDirectory();
-                  if (p.isWithin(booksDir.path, book.filePath)) {
-                    final file = File(book.filePath);
-                    if (await file.exists()) await file.delete();
+                  await DatabaseHelper.instance.deleteBook(book.id!);
+                  await PdfService.instance.evictBook(
+                    book.id!,
+                    filePath: book.filePath,
+                  );
+                  // Delete our managed copy if it lives inside app books storage.
+                  try {
+                    final booksDir = await _booksDirectory();
+                    if (p.isWithin(booksDir.path, book.filePath)) {
+                      await _deleteFileQuietly(book.filePath);
+                    }
+                  } catch (_) {}
+                  await _loadBooks();
+                } catch (e) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Không thể xóa sách: $e')),
+                    );
                   }
-                } catch (_) {}
-                _loadBooks();
+                }
               }
             },
             style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
@@ -214,24 +270,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return Scaffold(
       appBar: AppBar(
         title: Column(
+          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
               'ReadFlow',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20),
             ),
             Text(
               'Đọc truyện & Sách nói PDF Đa nền tảng',
-              style: theme.textTheme.labelSmall?.copyWith(color: Colors.grey),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
             ),
           ],
         ),
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
-          : _books.isEmpty
-              ? _buildEmptyState()
-              : _buildBookList(),
+          : _loadError != null && _books.isEmpty
+              ? _buildErrorState()
+              : _books.isEmpty
+                  ? _buildEmptyState()
+                  : _buildBookList(),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _isImporting ? null : _pickAndOpenPdf,
         icon: _isImporting
@@ -242,6 +307,42 @@ class _LibraryScreenState extends State<LibraryScreen> {
               )
             : const Icon(Icons.add_rounded),
         label: Text(_isImporting ? 'Đang mở...' : 'Mở file PDF'),
+      ),
+    );
+  }
+
+  Widget _buildErrorState() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              Icons.error_outline_rounded,
+              size: 64,
+              color: Theme.of(context).colorScheme.error,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              _loadError ?? 'Không thể tải danh sách thư viện.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.tonalIcon(
+              onPressed: () {
+                setState(() {
+                  _isLoading = true;
+                  _loadError = null;
+                });
+                _loadBooks();
+              },
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: const Text('Thử lại'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -282,7 +383,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
       itemBuilder: (context, index) {
         final book = _books[index];
         final pageCount = book.pageCount > 0 ? book.pageCount : 1;
-        final percent = ((book.lastReadPage + 1) * 100 / pageCount).clamp(0, 100).toInt();
+        final safeLastReadPage = book.lastReadPage.clamp(0, pageCount - 1);
+        final progress = ((safeLastReadPage + 1) / pageCount).clamp(0.0, 1.0);
+        final percent = ((safeLastReadPage + 1) * 100 / pageCount).clamp(0, 100).toInt();
 
         return Card(
           elevation: 2,
@@ -303,10 +406,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       color: Theme.of(context).colorScheme.primaryContainer,
                       borderRadius: BorderRadius.circular(10),
                     ),
-                    child: const Icon(
+                    child: Icon(
                       Icons.menu_book_rounded,
                       size: 28,
-                      color: Colors.blueAccent,
+                      color: Theme.of(context).colorScheme.onPrimaryContainer,
                     ),
                   ),
                   const SizedBox(width: 14),
@@ -324,11 +427,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         const SizedBox(height: 6),
                         Row(
                           children: [
-                            Text(
-                              'Đang đọc trang ${book.lastReadPage + 1} / $pageCount',
-                              style: const TextStyle(fontSize: 12, color: Colors.grey),
+                            Expanded(
+                              child: Text(
+                                'Đang đọc trang ${safeLastReadPage + 1} / $pageCount',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12, color: Colors.grey),
+                              ),
                             ),
-                            const Spacer(),
+                            const SizedBox(width: 8),
                             Text(
                               '$percent%',
                               style: TextStyle(
@@ -341,7 +448,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         ),
                         const SizedBox(height: 6),
                         LinearProgressIndicator(
-                          value: (book.lastReadPage + 1) / pageCount,
+                          value: progress,
                           borderRadius: BorderRadius.circular(4),
                           minHeight: 4,
                         ),

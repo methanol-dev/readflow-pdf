@@ -1,10 +1,35 @@
+import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'services/settings_service.dart';
 import 'ui/library/library_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await SettingsService.instance.init();
+
+  FlutterError.onError = (FlutterErrorDetails details) {
+    FlutterError.presentError(details);
+    if (kDebugMode) {
+      debugPrint('FlutterError: ${details.exceptionAsString()}');
+    }
+  };
+
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    if (kDebugMode) {
+      debugPrint('Unhandled async error: $error\n$stack');
+    }
+    return true;
+  };
+
+  try {
+    await SettingsService.instance.init();
+  } catch (e) {
+    if (kDebugMode) {
+      debugPrint('SettingsService.init failed, using defaults: $e');
+    }
+  }
+
   runApp(const ReadFlowApp());
 }
 

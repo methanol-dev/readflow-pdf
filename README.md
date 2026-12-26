@@ -1,6 +1,6 @@
 # ReadFlow - Trình Đọc Truyện & Sách Nói PDF Đa Nền Tảng (Android & iOS)
 
-**ReadFlow** là ứng dụng đọc sách và nghe sách nói PDF mã nguồn mở, tối ưu trải nghiệm đọc tiếng Việt với công nghệ dàn trang thông minh (**Reflow Mode**) và trình phát sách nói (**TTS Audiobook**) đọc liên tục toàn bộ tác phẩm trên cả **Android** và **iOS**.
+**ReadFlow** là ứng dụng đọc sách và nghe sách nói PDF đa nền tảng, tối ưu trải nghiệm đọc tiếng Việt với công nghệ dàn trang thông minh (**Reflow Mode**) và trình phát sách nói (**TTS Audiobook**) đọc liên tục toàn bộ tác phẩm trên cả **Android** và **iOS**.
 
 ---
 
@@ -51,3 +51,10 @@
   1. Cắm cáp iPhone vào máy tính Windows.
   2. Mở Sideloadly, kéo file `.ipa` vào và nhập Apple ID của bạn.
   3. Bấm **Start** để cài đặt trực tiếp lên iPhone.
+
+---
+
+## ⚖️ Ghi Chú Bản Quyền & Giấy Phép
+
+- Dự án sử dụng thư viện [`syncfusion_flutter_pdf`](https://pub.dev/packages/syncfusion_flutter_pdf), chịu sự điều chỉnh của **Syncfusion Essential Studio License** (yêu cầu **Syncfusion Community License** miễn phí cho cá nhân/tổ chức đủ điều kiện có doanh thu < 1 triệu USD/năm và < 5 lập trình viên, hoặc **Syncfusion Commercial License**).
+- Do phụ thuộc vào thành phần thương mại/Community của Syncfusion, ReadFlow **không** phát hành theo giấy phép mã nguồn mở OSI khi vẫn tích hợp `syncfusion_flutter_pdf`. Người dùng và bên phân phối lại cần tuân thủ điều khoản cấp phép tương ứng của Syncfusion.

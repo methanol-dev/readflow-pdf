@@ -29,6 +29,10 @@ class ReaderBottomBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final safePageCount = pageCount > 0 ? pageCount : 1;
+    final safePage = currentPage.clamp(0, safePageCount - 1);
+    final percent = ((safePage + 1) * 100 ~/ safePageCount).clamp(0, 100);
+    final isReflow = settings.viewMode == ViewMode.reflow;
 
     return Container(
       decoration: BoxDecoration(
@@ -52,7 +56,7 @@ class ReaderBottomBar extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    'Trang ${currentPage + 1} / $pageCount',
+                    'Trang ${safePage + 1} / $safePageCount',
                     style: TextStyle(
                       fontWeight: FontWeight.bold,
                       fontSize: 13,
@@ -60,8 +64,11 @@ class ReaderBottomBar extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    '${(currentPage + 1) * 100 ~/ pageCount}%',
-                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                    '$percent%',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ],
               ),
@@ -71,13 +78,21 @@ class ReaderBottomBar extends StatelessWidget {
                 children: [
                   IconButton.filledTonal(
                     icon: const Icon(Icons.format_size_rounded),
-                    onPressed: () => _showSheet(context, const TypographyBottomSheet()),
-                    tooltip: 'Cỡ chữ & Font',
+                    onPressed: isReflow
+                        ? () => _showSheet(context, const TypographyBottomSheet())
+                        : null,
+                    tooltip: isReflow
+                        ? 'Cỡ chữ & Font'
+                        : 'Chỉ dùng ở chế độ đọc chữ (Reflow)',
                   ),
                   IconButton.filledTonal(
                     icon: const Icon(Icons.color_lens_rounded),
-                    onPressed: () => _showSheet(context, const ThemeBottomSheet()),
-                    tooltip: 'Màu nền & Theme',
+                    onPressed: isReflow
+                        ? () => _showSheet(context, const ThemeBottomSheet())
+                        : null,
+                    tooltip: isReflow
+                        ? 'Màu nền & Theme'
+                        : 'Chỉ dùng ở chế độ đọc chữ (Reflow)',
                   ),
                   IconButton.filledTonal(
                     icon: const Icon(Icons.layers_rounded),
@@ -90,12 +105,20 @@ class ReaderBottomBar extends StatelessWidget {
                           ? Icons.swap_vert_rounded
                           : Icons.swap_horiz_rounded,
                     ),
-                    onPressed: () {
-                      SettingsService.instance.update(
-                        settings.copyWith(isContinuousScroll: !settings.isContinuousScroll),
-                      );
-                    },
-                    tooltip: settings.isContinuousScroll ? 'Đang cuộn dọc' : 'Đang lật trang',
+                    onPressed: isReflow
+                        ? () {
+                            SettingsService.instance.update(
+                              settings.copyWith(
+                                isContinuousScroll: !settings.isContinuousScroll,
+                              ),
+                            );
+                          }
+                        : null,
+                    tooltip: !isReflow
+                        ? 'Chỉ dùng ở chế độ đọc chữ (Reflow)'
+                        : (settings.isContinuousScroll
+                            ? 'Đang cuộn dọc'
+                            : 'Đang lật trang'),
                   ),
                 ],
               ),

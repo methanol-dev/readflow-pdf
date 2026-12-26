@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:readflow/models/book.dart';
 import 'package:readflow/models/reader_settings.dart';
+import 'package:readflow/services/tts_service.dart';
 
 void main() {
   test('Book model serialization and copyWith', () {
@@ -36,5 +37,22 @@ void main() {
 
     final dark = settings.copyWith(themePreset: ReaderThemePreset.darkNight);
     expect(dark.backgroundColor.toARGB32(), 0xFF1E1E1E);
+  });
+
+  test('TtsState errorMessage can be set, preserved, and cleared via copyWith', () {
+    const initial = TtsState();
+    expect(initial.errorMessage, isNull);
+
+    final withError = initial.copyWith(
+      isPlaying: false,
+      errorMessage: 'Không thể đọc nội dung trang này.',
+    );
+    expect(withError.errorMessage, 'Không thể đọc nội dung trang này.');
+
+    final preserved = withError.copyWith(currentPage: 2);
+    expect(preserved.errorMessage, 'Không thể đọc nội dung trang này.');
+
+    final cleared = preserved.copyWith(errorMessage: null);
+    expect(cleared.errorMessage, isNull);
   });
 }

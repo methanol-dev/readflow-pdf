@@ -25,15 +25,22 @@ class ReaderScreen extends StatefulWidget {
   State<ReaderScreen> createState() => _ReaderScreenState();
 }
 
-class _ReaderScreenState extends State<ReaderScreen> {
+class _ReaderScreenState extends State<ReaderScreen>
+    with WidgetsBindingObserver {
   static const _controlsAnimation = Duration(milliseconds: 200);
   static const _continuousCenterKey = ValueKey('continuous-center');
 
   late int _currentPage;
   late int _continuousAnchorPage;
+  late int _lastPersistedPage;
   int _continuousScrollEpoch = 0;
-  bool _wasContinuousScroll = false;
+  bool _wasContinuousVisible = false;
   bool _controlsVisible = true;
+  bool _isTogglingBookmark = false;
+  int _programmaticScrollCount = 0;
+  int? _lastFollowedTtsPage;
+  String? _lastShownTtsError;
+
   final Map<int, PdfPageContent> _pages = {};
   final Set<int> _loadingPages = {};
   final Map<int, GlobalKey> _continuousPageKeys = {};
@@ -49,9 +56,14 @@ class _ReaderScreenState extends State<ReaderScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _currentPage = widget.book.lastReadPage.clamp(0, _pageCount - 1);
     _continuousAnchorPage = _currentPage;
-    _wasContinuousScroll = SettingsService.instance.settings.value.isContinuousScroll;
+    _lastPersistedPage = _currentPage;
+    final initialSettings = SettingsService.instance.settings.value;
+    _wasContinuousVisible =
+        initialSettings.viewMode == ViewMode.reflow &&
+        initialSettings.isContinuousScroll;
 
     _loadPage(_currentPage);
     _loadPage(_currentPage + 1);
@@ -64,36 +76,89 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     SettingsService.instance.settings.removeListener(_onSettingsChanged);
-    final tts = TtsService.instance;
-    tts.state.removeListener(_onTtsStateChanged);
-    // The player controls only exist on this screen, so playback ends with it.
-    if (tts.state.value.isActive && tts.state.value.bookId == widget.book.id) {
-      tts.stop();
-    }
-    unawaited(PdfService.instance.releaseDocument());
+    TtsService.instance.state.removeListener(_onTtsStateChanged);
+    _persistCurrentPageIfDirty();
+    // Stop TTS scoped to this book (even if cold-init is still in flight).
+    unawaited(TtsService.instance.stop(bookId: widget.book.id));
+    unawaited(PdfService.instance.releaseDocument(filePath: widget.book.filePath));
     _singlePageScrollController.dispose();
     _continuousScrollController.dispose();
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      // Flush unsaved continuous-scroll progress; keep TTS running for
+      // background audiobook playback.
+      _persistCurrentPageIfDirty();
+    } else if (state == AppLifecycleState.detached) {
+      _persistCurrentPageIfDirty();
+      unawaited(TtsService.instance.stop(bookId: widget.book.id));
+    }
+  }
+
+  void _persistCurrentPageIfDirty() {
+    if (_bookId <= 0 || _currentPage == _lastPersistedPage) return;
+    _lastPersistedPage = _currentPage;
+    unawaited(
+      DatabaseHelper.instance
+          .updateProgress(_bookId, _currentPage)
+          .catchError((Object _) => 0),
+    );
+  }
+
   void _onSettingsChanged() {
+    if (!mounted) return;
     final settings = SettingsService.instance.settings.value;
-    final isContinuous = settings.isContinuousScroll;
-    if (isContinuous && !_wasContinuousScroll) {
+    final isContinuousVisible =
+        settings.viewMode == ViewMode.reflow && settings.isContinuousScroll;
+    if (isContinuousVisible && !_wasContinuousVisible) {
       setState(() {
         _continuousAnchorPage = _currentPage;
         _continuousScrollEpoch++;
+        _continuousPageKeys.clear();
       });
     }
-    _wasContinuousScroll = isContinuous;
+    _wasContinuousVisible = isContinuousVisible;
   }
 
   void _onTtsStateChanged() {
+    if (!mounted) return;
     final tts = TtsService.instance.state.value;
-    if (tts.isActive && tts.bookId == widget.book.id && tts.currentPage != _currentPage) {
-      // TtsService already persisted this position.
-      _changePage(tts.currentPage, persist: false, preferSmoothScroll: true);
+
+    final err = tts.errorMessage;
+    if (err != null && err.isNotEmpty) {
+      if (err != _lastShownTtsError) {
+        _lastShownTtsError = err;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(err)));
+      }
+    } else {
+      _lastShownTtsError = null;
+    }
+
+    if (!tts.isActive || tts.bookId != widget.book.id) {
+      _lastFollowedTtsPage = null;
+      return;
+    }
+
+    if (tts.currentPage != _lastFollowedTtsPage) {
+      _lastFollowedTtsPage = tts.currentPage;
+      _lastPersistedPage = tts.currentPage;
+      if (tts.currentPage != _currentPage) {
+        // TtsService already persisted this position.
+        _changePage(
+          tts.currentPage,
+          persist: false,
+          preferSmoothScroll: true,
+          fromTts: true,
+        );
+      }
     }
   }
 
@@ -153,24 +218,34 @@ class _ReaderScreenState extends State<ReaderScreen> {
     int newPage, {
     bool persist = true,
     bool preferSmoothScroll = false,
+    bool fromTts = false,
   }) {
     if (newPage < 0 || newPage >= _pageCount || newPage == _currentPage) return;
 
-    final isContinuous = SettingsService.instance.settings.value.isContinuousScroll;
-    if (isContinuous) {
+    final settings = SettingsService.instance.settings.value;
+    final isContinuousVisible =
+        settings.viewMode == ViewMode.reflow && settings.isContinuousScroll;
+
+    if (isContinuousVisible) {
       final targetCtx = _continuousPageKeys[newPage]?.currentContext;
       if (preferSmoothScroll && targetCtx != null) {
         setState(() => _currentPage = newPage);
-        Scrollable.ensureVisible(
-          targetCtx,
-          duration: const Duration(milliseconds: 250),
-          alignment: 0.08,
+        _programmaticScrollCount++;
+        unawaited(
+          Scrollable.ensureVisible(
+            targetCtx,
+            duration: const Duration(milliseconds: 250),
+            alignment: 0.08,
+          ).whenComplete(() {
+            if (_programmaticScrollCount > 0) _programmaticScrollCount--;
+          }),
         );
       } else {
         setState(() {
           _currentPage = newPage;
           _continuousAnchorPage = newPage;
           _continuousScrollEpoch++;
+          _continuousPageKeys.clear();
         });
       }
     } else {
@@ -178,10 +253,34 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
 
     if (persist) {
-      unawaited(DatabaseHelper.instance.updateProgress(_bookId, newPage).catchError((Object _) => 0));
+      _persistCurrentPageIfDirty();
+    } else {
+      _lastPersistedPage = newPage;
     }
-    _loadPage(newPage);
-    _loadPage(newPage + 1);
+
+    if (!fromTts) {
+      final tts = TtsService.instance.state.value;
+      if (tts.isActive && tts.bookId == widget.book.id) {
+        if (tts.isPlaying) {
+          _lastFollowedTtsPage = newPage;
+          unawaited(
+            TtsService.instance.startReading(
+              book: widget.book,
+              startPage: newPage,
+              startParagraph: 0,
+            ),
+          );
+        } else {
+          _lastFollowedTtsPage = null;
+          unawaited(TtsService.instance.stop(bookId: widget.book.id));
+        }
+      }
+    }
+
+    if (settings.viewMode == ViewMode.reflow) {
+      _loadPage(newPage);
+      _loadPage(newPage + 1);
+    }
 
     if (_singlePageScrollController.hasClients) {
       _singlePageScrollController.jumpTo(0);
@@ -194,31 +293,41 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   Future<void> _toggleBookmark() async {
-    final existing = _bookmarks.where((b) => b.pageIndex == _currentPage).toList();
+    if (_isTogglingBookmark) return;
+    _isTogglingBookmark = true;
+    try {
+      final existing =
+          _bookmarks.where((b) => b.pageIndex == _currentPage).toList();
 
-    if (existing.isNotEmpty) {
-      for (final bookmark in existing) {
-        if (bookmark.id != null) await DatabaseHelper.instance.deleteBookmark(bookmark.id!);
+      if (existing.isNotEmpty) {
+        for (final bookmark in existing) {
+          if (bookmark.id != null) {
+            await DatabaseHelper.instance.deleteBookmark(bookmark.id!);
+          }
+        }
+      } else {
+        await DatabaseHelper.instance.insertBookmark(Bookmark(
+          bookId: _bookId,
+          pageIndex: _currentPage,
+          title: 'Trang ${_currentPage + 1}',
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+        ));
       }
-    } else {
-      await DatabaseHelper.instance.insertBookmark(Bookmark(
-        bookId: _bookId,
-        pageIndex: _currentPage,
-        title: 'Trang ${_currentPage + 1}',
-        createdAt: DateTime.now().millisecondsSinceEpoch,
-      ));
-    }
 
-    await _reloadBookmarks();
+      await _reloadBookmarks();
+    } finally {
+      _isTogglingBookmark = false;
+    }
   }
 
   void _toggleTts() {
     final tts = TtsService.instance.state.value;
-    if (tts.isPlaying) {
+    if (tts.isPlaying && tts.bookId == widget.book.id) {
       TtsService.instance.pause();
     } else if (tts.isPaused && tts.bookId == widget.book.id) {
       TtsService.instance.resume();
     } else {
+      _lastFollowedTtsPage = _currentPage;
       TtsService.instance.startReading(
         book: widget.book,
         startPage: _currentPage,
@@ -233,7 +342,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   void _toggleViewMode() {
     final settings = SettingsService.instance.settings.value;
-    final next = settings.viewMode == ViewMode.reflow ? ViewMode.originalPage : ViewMode.reflow;
+    final next = settings.viewMode == ViewMode.reflow
+        ? ViewMode.originalPage
+        : ViewMode.reflow;
     SettingsService.instance.update(settings.copyWith(viewMode: next));
   }
 
@@ -254,85 +365,139 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  Widget _buildBottomClearance({
+    required double defaultHeight,
+    required double ttsHeight,
+  }) {
+    return ValueListenableBuilder<TtsState>(
+      valueListenable: TtsService.instance.state,
+      builder: (context, tts, _) {
+        final isTtsForThisBook = tts.isActive && tts.bookId == widget.book.id;
+        return SizedBox(height: isTtsForThisBook ? ttsHeight : defaultHeight);
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isBookmarked = _bookmarks.any((b) => b.pageIndex == _currentPage);
 
-    return ValueListenableBuilder<ReaderSettings>(
-      valueListenable: SettingsService.instance.settings,
-      builder: (context, settings, _) {
-        return Scaffold(
-          backgroundColor: settings.backgroundColor,
-          body: Stack(
-            children: [
-              // 1. Reading canvas
-              Positioned.fill(child: _buildCanvas(settings)),
-
-              // 2. Top app bar
-              AnimatedPositioned(
-                duration: _controlsAnimation,
-                top: _controlsVisible ? 0 : -100,
-                left: 0,
-                right: 0,
-                child: ReaderTopBar(
-                  title: widget.book.title,
-                  viewMode: settings.viewMode,
-                  isBookmarked: isBookmarked,
-                  onBack: () {
-                    // Stop now rather than after the pop transition finishes.
-                    TtsService.instance.stop();
-                    Navigator.pop(context);
-                  },
-                  onToggleViewMode: _toggleViewMode,
-                  onToggleTts: _toggleTts,
-                  onToggleBookmark: _toggleBookmark,
-                  onOpenContents: _openContents,
-                ),
-              ),
-
-              // 3. Bottom control bar, replaced by the player while TTS is active
-              ValueListenableBuilder<TtsState>(
-                valueListenable: TtsService.instance.state,
-                builder: (context, tts, child) {
-                  return AnimatedPositioned(
-                    duration: _controlsAnimation,
-                    bottom: (_controlsVisible && !tts.isActive) ? 0 : -140,
-                    left: 0,
-                    right: 0,
-                    child: child!,
-                  );
-                },
-                child: ReaderBottomBar(
-                  currentPage: _currentPage,
-                  pageCount: _pageCount,
-                  settings: settings,
-                  onToggleViewMode: _toggleViewMode,
-                ),
-              ),
-
-              // 4. Floating TTS player bar
-              Positioned(
-                bottom: 0,
-                left: 0,
-                right: 0,
-                child: ValueListenableBuilder<TtsState>(
-                  valueListenable: TtsService.instance.state,
-                  builder: (context, tts, _) {
-                    return TtsPlayerBar(
-                      state: tts,
-                      onTogglePlay: _toggleTts,
-                      onPrevious: TtsService.instance.previousParagraph,
-                      onNext: TtsService.instance.nextParagraph,
-                      onStop: TtsService.instance.stop,
-                      onSetSpeed: TtsService.instance.setSpeechRate,
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        );
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          _persistCurrentPageIfDirty();
+          unawaited(TtsService.instance.stop(bookId: widget.book.id));
+        }
       },
+      child: ValueListenableBuilder<ReaderSettings>(
+        valueListenable: SettingsService.instance.settings,
+        builder: (context, settings, _) {
+          return Scaffold(
+            backgroundColor: settings.backgroundColor,
+            body: Stack(
+              children: [
+                // 1. Reading canvas
+                Positioned.fill(child: _buildCanvas(settings)),
+
+                // 2. Top app bar
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    ignoring: !_controlsVisible,
+                    child: ExcludeSemantics(
+                      excluding: !_controlsVisible,
+                      child: AnimatedSlide(
+                        duration: _controlsAnimation,
+                        curve: Curves.easeOut,
+                        offset: _controlsVisible
+                            ? Offset.zero
+                            : const Offset(0, -1.2),
+                        child: ReaderTopBar(
+                          title: widget.book.title,
+                          bookId: widget.book.id,
+                          viewMode: settings.viewMode,
+                          isBookmarked: isBookmarked,
+                          onBack: () {
+                            _persistCurrentPageIfDirty();
+                            unawaited(
+                              TtsService.instance.stop(bookId: widget.book.id),
+                            );
+                            Navigator.pop(context);
+                          },
+                          onToggleViewMode: _toggleViewMode,
+                          onToggleTts: _toggleTts,
+                          onToggleBookmark: _toggleBookmark,
+                          onOpenContents: _openContents,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                // 3. Bottom control bar, replaced by the player while TTS is active
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: ValueListenableBuilder<TtsState>(
+                    valueListenable: TtsService.instance.state,
+                    builder: (context, tts, child) {
+                      final isTtsForThisBook =
+                          tts.isActive && tts.bookId == widget.book.id;
+                      final showBottomBar =
+                          _controlsVisible && !isTtsForThisBook;
+                      return IgnorePointer(
+                        ignoring: !showBottomBar,
+                        child: ExcludeSemantics(
+                          excluding: !showBottomBar,
+                          child: AnimatedSlide(
+                            duration: _controlsAnimation,
+                            curve: Curves.easeOut,
+                            offset: showBottomBar
+                                ? Offset.zero
+                                : const Offset(0, 1.2),
+                            child: child!,
+                          ),
+                        ),
+                      );
+                    },
+                    child: ReaderBottomBar(
+                      currentPage: _currentPage,
+                      pageCount: _pageCount,
+                      settings: settings,
+                      onToggleViewMode: _toggleViewMode,
+                    ),
+                  ),
+                ),
+
+                // 4. Floating TTS player bar
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: ValueListenableBuilder<TtsState>(
+                    valueListenable: TtsService.instance.state,
+                    builder: (context, tts, _) {
+                      return TtsPlayerBar(
+                        state: tts,
+                        bookId: widget.book.id,
+                        onTogglePlay: _toggleTts,
+                        onPrevious: TtsService.instance.previousParagraph,
+                        onNext: TtsService.instance.nextParagraph,
+                        onStop: () =>
+                            TtsService.instance.stop(bookId: widget.book.id),
+                        onSetSpeed: TtsService.instance.setSpeechRate,
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -373,7 +538,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         }
       },
       onTapUp: (details) {
-        final screenWidth = MediaQuery.of(context).size.width;
+        final screenWidth = MediaQuery.sizeOf(context).width;
         final x = details.globalPosition.dx;
         if (x < screenWidth * 0.22) {
           _changePage(_currentPage - 1);
@@ -385,7 +550,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
       },
       child: SafeArea(
         child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: settings.horizontalPadding.toDouble()),
+          padding: EdgeInsets.symmetric(
+            horizontal: settings.horizontalPadding.toDouble(),
+          ),
           child: Column(
             children: [
               const SizedBox(height: 56), // Space for the top bar
@@ -406,7 +573,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                             children: [
                               _buildEmptyOrErrorNotice(
                                 pageIndex: _currentPage,
-                                isError: page.isError,
+                                page: page,
                                 textColor: settings.textColor,
                               ),
                               _buildEndOfPageCard(settings.textColor),
@@ -438,9 +605,20 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   Widget _buildEmptyOrErrorNotice({
     required int pageIndex,
-    required bool isError,
+    required PdfPageContent page,
     required Color textColor,
   }) {
+    final isError = page.isError;
+    final String message;
+    if (!isError) {
+      message = 'Trang này không có văn bản (trang trống hoặc trang ảnh).';
+    } else if (page.paragraphs.isNotEmpty &&
+        page.paragraphs.first != 'Không thể đọc nội dung trang này.') {
+      message = page.paragraphs.first;
+    } else {
+      message = 'Không thể đọc nội dung trang ${pageIndex + 1}.';
+    }
+
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 16),
       padding: const EdgeInsets.all(16),
@@ -452,9 +630,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            isError
-                ? 'Không thể đọc nội dung trang ${pageIndex + 1}.'
-                : 'Trang này không có văn bản (trang trống hoặc trang ảnh).',
+            message,
             textAlign: TextAlign.center,
             style: TextStyle(color: textColor.withValues(alpha: 0.75), fontSize: 14),
           ),
@@ -482,32 +658,43 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   Widget _buildEndOfPageCard(Color textColor) {
-    if (_currentPage >= _pageCount - 1) return const SizedBox(height: 80);
+    if (_currentPage >= _pageCount - 1) {
+      return _buildBottomClearance(defaultHeight: 80, ttsHeight: 180);
+    }
 
-    return Padding(
-      padding: const EdgeInsets.only(top: 20, bottom: 80),
-      child: InkWell(
-        onTap: () => _changePage(_currentPage + 1),
-        borderRadius: BorderRadius.circular(14),
-        child: Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: textColor.withValues(alpha: 0.08),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 20),
+          child: InkWell(
+            onTap: () => _changePage(_currentPage + 1),
             borderRadius: BorderRadius.circular(14),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Text(
-                'Hết trang ${_currentPage + 1} • Sang Trang ${_currentPage + 2}',
-                style: TextStyle(color: textColor, fontWeight: FontWeight.bold),
+            child: Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: textColor.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(14),
               ),
-              const SizedBox(width: 8),
-              Icon(Icons.arrow_forward_rounded, color: textColor, size: 18),
-            ],
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    'Hết trang ${_currentPage + 1} • Sang Trang ${_currentPage + 2}',
+                    style: TextStyle(
+                      color: textColor,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(Icons.arrow_forward_rounded, color: textColor, size: 18),
+                ],
+              ),
+            ),
           ),
         ),
-      ),
+        _buildBottomClearance(defaultHeight: 80, ttsHeight: 180),
+      ],
     );
   }
 
@@ -519,13 +706,16 @@ class _ReaderScreenState extends State<ReaderScreen> {
       onTap: _toggleControls,
       child: SafeArea(
         child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: settings.horizontalPadding.toDouble()),
+          padding: EdgeInsets.symmetric(
+            horizontal: settings.horizontalPadding.toDouble(),
+          ),
           child: NotificationListener<ScrollNotification>(
             onNotification: (notification) => _handleContinuousScroll(notification),
             child: CustomScrollView(
               key: ValueKey('continuous-$anchor-$_continuousScrollEpoch'),
               controller: _continuousScrollController,
               center: _continuousCenterKey,
+              anchor: anchor > 0 ? 0.08 : 0.0,
               slivers: [
                 if (anchor > 0)
                   SliverList.builder(
@@ -560,8 +750,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
       key: key,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (pageIndex == 0 || pageIndex == _continuousAnchorPage)
-          const SizedBox(height: 52),
+        if (pageIndex == 0) const SizedBox(height: 52),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 20),
           child: Center(
@@ -583,7 +772,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         else if (page.isError || page.paragraphs.isEmpty)
           _buildEmptyOrErrorNotice(
             pageIndex: pageIndex,
-            isError: page.isError,
+            page: page,
             textColor: settings.textColor,
           )
         else
@@ -595,18 +784,20 @@ class _ReaderScreenState extends State<ReaderScreen> {
               paragraphIndex: index,
               settings: settings,
             ),
-        if (pageIndex == _pageCount - 1) const SizedBox(height: 100),
+        if (pageIndex == _pageCount - 1)
+          _buildBottomClearance(defaultHeight: 100, ttsHeight: 200),
       ],
     );
   }
 
   bool _handleContinuousScroll(ScrollNotification notification) {
+    if (_programmaticScrollCount > 0) return false;
     if (notification is! ScrollUpdateNotification &&
         notification is! ScrollEndNotification) {
       return false;
     }
 
-    final topLimit = MediaQuery.of(context).padding.top + 120;
+    final topLimit = MediaQuery.paddingOf(context).top + 120;
     int? activePage;
     double bestDistance = double.infinity;
 
@@ -614,7 +805,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
       final ctx = entry.value.currentContext;
       if (ctx == null) continue;
       final renderBox = ctx.findRenderObject();
-      if (renderBox is! RenderBox || !renderBox.attached) continue;
+      if (renderBox is! RenderBox || !renderBox.attached || !renderBox.hasSize) {
+        continue;
+      }
       final top = renderBox.localToGlobal(Offset.zero).dy;
       final bottom = top + renderBox.size.height;
       if (bottom < topLimit - 40) continue;
@@ -632,18 +825,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (activePage != null && activePage != _currentPage) {
       setState(() => _currentPage = activePage!);
       if (notification is ScrollEndNotification) {
-        unawaited(
-          DatabaseHelper.instance
-              .updateProgress(_bookId, activePage)
-              .catchError((Object _) => 0),
-        );
+        _persistCurrentPageIfDirty();
       }
     } else if (notification is ScrollEndNotification) {
-      unawaited(
-        DatabaseHelper.instance
-            .updateProgress(_bookId, _currentPage)
-            .catchError((Object _) => 0),
-      );
+      _persistCurrentPageIfDirty();
     }
     return false;
   }

@@ -27,12 +27,14 @@ class PdfLinePosition {
   /// The line's text with spacing derived from run positions.
   final String text;
   final double left;
+  final double? right;
   final double top;
   final double height;
 
   const PdfLinePosition({
     required this.text,
     required this.left,
+    this.right,
     required this.top,
     required this.height,
   });
@@ -65,17 +67,20 @@ const double _maxAverageWordLength = 12;
 // How far ahead to look for the positioned line matching a layout line.
 const int _alignmentWindow = 4;
 
-const List<String> _listMarkers = ['-', '—', '–', '•'];
+// Bullet markers or dash markers followed by whitespace so negative numbers
+// (e.g. "-5°C") and non-list leading dashes do not split paragraphs.
+final RegExp _startsListItem = RegExp(r'^(?:•|[-—–]\s)');
 
 final RegExp _whitespace = RegExp(r'\s+');
-final RegExp _endsWithHyphenatedWord = RegExp(r'\w-$');
-final RegExp _startsWithWordChar = RegExp(r'^\w');
+final RegExp _endsWithHyphenatedWord = RegExp(r'[\p{L}\p{N}]-$', unicode: true);
+final RegExp _startsWithWordChar = RegExp(r'^[\p{L}\p{N}]', unicode: true);
 final RegExp _endsSentence = RegExp(r'[.!?…”"’»]$');
 final RegExp _startsSentence = RegExp(r'^[\p{Lu}0-9“"‘«]', unicode: true);
 
 /// Joins the runs of one line, inserting spaces only where the page has one.
 String joinLineWords(List<PdfWordBox> words, double lineHeight) {
-  final gapLimit = lineHeight * _wordGapFactor;
+  final effectiveHeight = lineHeight > 0 ? lineHeight : 12.0;
+  final gapLimit = effectiveHeight * _wordGapFactor;
   final buffer = StringBuffer();
   double? previousRight;
   var spacePending = false;
@@ -88,7 +93,7 @@ String joinLineWords(List<PdfWordBox> words, double lineHeight) {
     if (previousRight != null) {
       final gap = word.left - previousRight;
       // A large backwards jump is a new block on the same row, not a word part.
-      if (spacePending || gap > gapLimit || gap < -lineHeight) {
+      if (spacePending || gap > gapLimit || gap < -effectiveHeight) {
         buffer.write(' ');
       }
     }
@@ -128,9 +133,13 @@ List<String> paragraphsFromPageText(
     final previous = lines[i - 1];
     final line = lines[i];
 
+    final isHyphenContinuation =
+        _endsWithHyphenatedWord.hasMatch(previous.text) &&
+        _startsWithWordChar.hasMatch(line.text);
     final startsParagraph = line.blankBefore ||
-        _listMarkers.any(line.text.startsWith) ||
-        previous.text.length < longest * _shortLineFactor ||
+        _startsListItem.hasMatch(line.text) ||
+        (!isHyphenContinuation &&
+            previous.text.length < longest * _shortLineFactor) ||
         _breaksByPosition(previous, line, basePitch, bodyLeft);
 
     if (startsParagraph) {
@@ -163,10 +172,11 @@ bool _breaksByPosition(_Line previous, _Line line, double? basePitch, double bod
     return _endsSentence.hasMatch(previous.text) && _startsSentence.hasMatch(line.text);
   }
 
+  final effectiveHeight = position.height > 0 ? position.height : 12.0;
   final pitch = position.top - above.top;
-  final movedUp = pitch < -position.height * 0.5;
+  final movedUp = pitch < -effectiveHeight * 0.5;
   final extraSpacing = basePitch != null && pitch > basePitch * _paragraphPitchFactor;
-  final indent = position.height * 0.8;
+  final indent = effectiveHeight * 0.8;
   final firstLineIndent =
       position.left - bodyLeft > indent && position.left - above.left > indent;
   return movedUp || extraSpacing || firstLineIndent;
@@ -215,22 +225,73 @@ List<_Line> _resolveLines(List<_Line> layoutLines, List<PdfLinePosition> placed)
 /// Merges positioned lines that share a visual row. A superscript, such as a
 /// footnote mark, is reported as a line of its own slightly above its row.
 List<PdfLinePosition> _mergeSameRow(List<PdfLinePosition> placed) {
-  final rows = <PdfLinePosition>[];
-  for (final line in placed) {
-    if (rows.isNotEmpty) {
-      final row = rows.last;
-      final tallest = row.height > line.height ? row : line;
-      if ((line.top - row.top).abs() < tallest.height * 0.5) {
-        rows[rows.length - 1] = PdfLinePosition(
-          text: '${row.text} ${line.text}',
-          left: row.left < line.left ? row.left : line.left,
-          top: tallest.top,
-          height: tallest.height,
-        );
+  final groups = <List<(int, PdfLinePosition)>>[];
+  final groupTops = <double>[];
+  final groupHeights = <double>[];
+
+  for (var i = 0; i < placed.length; i++) {
+    final line = placed[i];
+    final lineHeight = line.height > 0 ? line.height : 12.0;
+    if (groups.isNotEmpty) {
+      final refTop = groupTops.last;
+      final refHeight = groupHeights.last;
+      final tallestHeight = refHeight > lineHeight ? refHeight : lineHeight;
+      if ((line.top - refTop).abs() < tallestHeight * 0.5) {
+        groups.last.add((i, line));
+        if (lineHeight > refHeight) {
+          groupHeights[groupHeights.length - 1] = lineHeight;
+          groupTops[groupTops.length - 1] = line.top;
+        }
         continue;
       }
     }
-    rows.add(line);
+    groups.add([(i, line)]);
+    groupTops.add(line.top);
+    groupHeights.add(lineHeight);
+  }
+
+  final rows = <PdfLinePosition>[];
+  for (var g = 0; g < groups.length; g++) {
+    final items = groups[g];
+    if (items.length == 1) {
+      rows.add(items.first.$2);
+      continue;
+    }
+    // Sort stably left-to-right so out-of-order runs on the same row are
+    // reassembled in visual reading order.
+    items.sort((a, b) {
+      final cmp = a.$2.left.compareTo(b.$2.left);
+      return cmp != 0 ? cmp : a.$1.compareTo(b.$1);
+    });
+
+    final rowHeight = groupHeights[g];
+    final gapLimit = rowHeight * _wordGapFactor;
+    final buf = StringBuffer(items.first.$2.text);
+    var prevRight = items.first.$2.right;
+    double? maxRight = prevRight;
+
+    for (var k = 1; k < items.length; k++) {
+      final seg = items[k].$2;
+      final needsSpace = prevRight == null
+          ? true
+          : (seg.left - prevRight > gapLimit || seg.left - prevRight < -rowHeight);
+      if (needsSpace) buf.write(' ');
+      buf.write(seg.text);
+      if (seg.right != null) {
+        prevRight = seg.right;
+        if (maxRight == null || seg.right! > maxRight) maxRight = seg.right;
+      } else {
+        prevRight = null;
+      }
+    }
+
+    rows.add(PdfLinePosition(
+      text: buf.toString(),
+      left: items.first.$2.left,
+      right: maxRight,
+      top: groupTops[g],
+      height: rowHeight,
+    ));
   }
   return rows;
 }

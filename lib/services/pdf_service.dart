@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
 import '../models/outline_item.dart';
@@ -18,37 +20,135 @@ class PdfService {
 
   static const Duration _pageExtractTimeout = Duration(seconds: 4);
   static const Duration _documentTimeout = Duration(seconds: 20);
+  static const int maxMemoryCachePages = 60;
 
-  // Extracted pages per book id, for instant re-rendering.
-  final Map<int, Map<int, PdfPageContent>> _memoryCache = {};
+  static const String genericErrorMessage =
+      'Không thể đọc nội dung trang này.';
+  static const String encryptedErrorMessage =
+      'Tài liệu PDF này được bảo vệ bằng mật khẩu nên không thể đọc văn bản.';
+
+  // Bounded LRU cache of extracted pages keyed by (bookId, pageIndex).
+  final LinkedHashMap<(int, int), PdfPageContent> _memoryCache =
+      LinkedHashMap<(int, int), PdfPageContent>();
 
   // Page loads in flight, so the reader and TTS asking for the same page
   // share one extraction.
-  final Map<(int, int), Future<PdfPageContent>> _pendingLoads = {};
+  final Map<(int, String, int), Future<PdfPageContent>> _pendingLoads = {};
 
   // Files where Syncfusion's extractor hung or timed out; subsequent pages skip
   // Syncfusion directly and use the bounded pure-Dart extractor.
   final Set<String> _preferSafeExtractor = {};
+
+  // Monotonic sequence tracking active loads vs releases so a delayed
+  // releaseDocument() cannot close a newly opened book and an in-flight
+  // _loadUncached cannot repin a document after release.
+  int _sessionSeq = 0;
+  int _globalReleasedAt = 0;
+  final Map<String, int> _pathReleasedAt = {};
+  final Map<String, int> _latestLoadSeq = {};
 
   // Serializes worker requests so one slow page doesn't freeze the UI and
   // timeouts can cleanly kill and respawn the worker isolate.
   _PdfIsolateWorker? _worker;
   Future<void> _workerLock = Future.value();
 
+  @visibleForTesting
+  int get memoryCacheLength => _memoryCache.length;
+
+  @visibleForTesting
+  bool isCachedInMemory(int bookId, int pageIndex) =>
+      _memoryCache.containsKey((bookId, pageIndex));
+
+  @visibleForTesting
+  Future<String?> debugOpenDocumentPath() {
+    final completer = Completer<String?>();
+    _workerLock = _workerLock.then((_) async {
+      try {
+        final worker = _worker;
+        if (worker == null || worker.isDisposed) {
+          if (!completer.isCompleted) completer.complete(null);
+          return;
+        }
+        final path = await worker
+            .getOpenPath()
+            .timeout(const Duration(seconds: 5));
+        if (!completer.isCompleted) completer.complete(path);
+      } catch (_) {
+        if (!completer.isCompleted) completer.complete(null);
+      }
+    });
+    return completer.future;
+  }
+
   void clearMemoryCache() {
     _memoryCache.clear();
   }
 
-  /// Releases the document held open in the background worker to free memory.
-  Future<void> releaseDocument() {
-    final worker = _worker;
-    if (worker != null && !worker.isDisposed) {
-      return _runInWorker(
-        (w) => w.release(),
-        timeout: const Duration(seconds: 5),
-      ).catchError((Object _) {});
+  PdfPageContent? _getFromMemoryCache(int bookId, int pageIndex) {
+    if (bookId <= 0) return null;
+    final key = (bookId, pageIndex);
+    final cached = _memoryCache.remove(key);
+    if (cached != null) {
+      _memoryCache[key] = cached;
+    }
+    return cached;
+  }
+
+  void _putInMemoryCache(int bookId, int pageIndex, PdfPageContent content) {
+    if (bookId <= 0) return;
+    final key = (bookId, pageIndex);
+    _memoryCache.remove(key);
+    _memoryCache[key] = content;
+    while (_memoryCache.length > maxMemoryCachePages) {
+      _memoryCache.remove(_memoryCache.keys.first);
+    }
+  }
+
+  bool _isDocumentReleased(String filePath) {
+    final latestLoad = _latestLoadSeq[filePath] ?? 0;
+    return _globalReleasedAt > latestLoad ||
+        (_pathReleasedAt[filePath] ?? 0) > latestLoad;
+  }
+
+  /// Evicts cached pages for [bookId], clears any safe-extractor memoization
+  /// for [filePath], and releases the open document when [filePath] is given.
+  Future<void> evictBook(int bookId, {String? filePath}) {
+    _memoryCache.removeWhere((key, _) => key.$1 == bookId);
+    if (filePath != null) {
+      _preferSafeExtractor.remove(filePath);
+      return releaseDocument(filePath: filePath);
     }
     return Future.value();
+  }
+
+  /// Releases the document held open in the background worker to free memory.
+  ///
+  /// When [filePath] is provided, only releases if the currently open document
+  /// matches [filePath]; when `null`, releases unconditionally.
+  Future<void> releaseDocument({String? filePath}) {
+    final seq = ++_sessionSeq;
+    if (filePath == null) {
+      _globalReleasedAt = seq;
+    } else {
+      _pathReleasedAt[filePath] = seq;
+    }
+    final completer = Completer<void>();
+    _workerLock = _workerLock.then((_) async {
+      try {
+        final worker = _worker;
+        if (worker != null && !worker.isDisposed) {
+          await worker
+              .release(filePath: filePath)
+              .timeout(const Duration(seconds: 5));
+        }
+      } catch (_) {
+        _worker?.kill();
+        _worker = null;
+      } finally {
+        if (!completer.isCompleted) completer.complete();
+      }
+    });
+    return completer.future;
   }
 
   Future<T> _runInWorker<T>(
@@ -58,6 +158,10 @@ class PdfService {
     final completer = Completer<T>();
     _workerLock = _workerLock.then((_) async {
       try {
+        if (_worker != null && _worker!.isDisposed) {
+          _worker!.kill();
+          _worker = null;
+        }
         final worker = _worker ??= await _PdfIsolateWorker.spawn(timeout: timeout);
         final result = await action(worker).timeout(timeout);
         if (!completer.isCompleted) completer.complete(result);
@@ -84,7 +188,12 @@ class PdfService {
   Future<List<OutlineItem>> getOutline(String filePath) async {
     try {
       return await _runInWorker(
-        (worker) => worker.getOutline(filePath),
+        (worker) async {
+          if (_preferSafeExtractor.contains(filePath)) {
+            return const <OutlineItem>[];
+          }
+          return worker.getOutline(filePath);
+        },
         timeout: _documentTimeout,
       );
     } catch (_) {
@@ -98,11 +207,19 @@ class PdfService {
     required int pageIndex,
     required int totalPages,
   }) {
+    if (pageIndex < 0 || pageIndex >= totalPages) {
+      return Future.value(
+        PdfPageContent(pageIndex: pageIndex, paragraphs: const []),
+      );
+    }
+
+    _latestLoadSeq[filePath] = ++_sessionSeq;
+
     // 1. RAM cache
-    final cached = _memoryCache[bookId]?[pageIndex];
+    final cached = _getFromMemoryCache(bookId, pageIndex);
     if (cached != null) return Future.value(cached);
 
-    final key = (bookId, pageIndex);
+    final key = (bookId, filePath, pageIndex);
     return _pendingLoads[key] ??= _loadUncached(
       bookId: bookId,
       filePath: filePath,
@@ -121,12 +238,28 @@ class PdfService {
     required int totalPages,
   }) async {
     // 2. Database cache
-    var paragraphs = await _readCachedParagraphs(bookId, pageIndex);
+    var paragraphs = bookId > 0
+        ? await _readCachedParagraphs(bookId, pageIndex)
+        : null;
+    String? errorMessage;
 
     // 3. Extract text from the PDF in the background worker
     if (paragraphs == null) {
-      paragraphs = await _extractParagraphs(filePath, pageIndex, totalPages);
-      if (paragraphs != null) {
+      if (_isDocumentReleased(filePath)) {
+        return PdfPageContent(
+          pageIndex: pageIndex,
+          paragraphs: const [genericErrorMessage],
+          isError: true,
+        );
+      }
+      final extracted = await _extractParagraphs(
+        filePath,
+        pageIndex,
+        totalPages,
+      );
+      paragraphs = extracted.paragraphs;
+      errorMessage = extracted.errorMessage;
+      if (paragraphs != null && bookId > 0) {
         unawaited(
           DatabaseHelper.instance
               .cachePage(bookId, pageIndex, jsonEncode(paragraphs))
@@ -138,7 +271,7 @@ class PdfService {
     if (paragraphs == null) {
       return PdfPageContent(
         pageIndex: pageIndex,
-        paragraphs: const ['Không thể đọc nội dung trang này.'],
+        paragraphs: [errorMessage ?? genericErrorMessage],
         isError: true,
       );
     }
@@ -147,7 +280,7 @@ class PdfService {
       pageIndex: pageIndex,
       paragraphs: paragraphs,
     );
-    (_memoryCache[bookId] ??= {})[pageIndex] = content;
+    _putInMemoryCache(bookId, pageIndex, content);
     return content;
   }
 
@@ -161,41 +294,66 @@ class PdfService {
     }
   }
 
-  /// Returns null when the page could not be read.
-  Future<List<String>?> _extractParagraphs(
+  /// Returns `paragraphs: null` (with an optional [errorMessage]) when the
+  /// page could not be read.
+  Future<({List<String>? paragraphs, String? errorMessage})> _extractParagraphs(
     String filePath,
     int pageIndex,
     int totalPages,
   ) async {
-    if (pageIndex < 0 || pageIndex >= totalPages) return const [];
-    final useSafeOnly = _preferSafeExtractor.contains(filePath);
+    if (pageIndex < 0 || pageIndex >= totalPages) {
+      return (paragraphs: const <String>[], errorMessage: null);
+    }
     try {
-      return await _runInWorker(
-        (worker) => worker.extractPage(
-          filePath,
-          pageIndex,
-          preferSafeOnly: useSafeOnly,
-        ),
+      final result = await _runInWorker(
+        (worker) async {
+          if (_isDocumentReleased(filePath)) {
+            throw const _DocumentReleasedException();
+          }
+          return worker.extractPage(
+            filePath,
+            pageIndex,
+            preferSafeOnly: _preferSafeExtractor.contains(filePath),
+          );
+        },
         timeout: _pageExtractTimeout,
       );
+      return (paragraphs: result, errorMessage: null);
+    } on _DocumentReleasedException {
+      return (paragraphs: null, errorMessage: genericErrorMessage);
+    } on PdfEncryptedException {
+      return (paragraphs: null, errorMessage: encryptedErrorMessage);
     } on TimeoutException {
       // Syncfusion hung (e.g. inline image / cyclic Form XObject). Remember this
       // file so subsequent pages skip straight to the bounded fallback.
       _preferSafeExtractor.add(filePath);
+      if (_isDocumentReleased(filePath)) {
+        return (paragraphs: null, errorMessage: genericErrorMessage);
+      }
       try {
-        return await _runInWorker(
-          (worker) => worker.extractPage(
-            filePath,
-            pageIndex,
-            preferSafeOnly: true,
-          ),
+        final result = await _runInWorker(
+          (worker) async {
+            if (_isDocumentReleased(filePath)) {
+              throw const _DocumentReleasedException();
+            }
+            return worker.extractPage(
+              filePath,
+              pageIndex,
+              preferSafeOnly: true,
+            );
+          },
           timeout: _pageExtractTimeout,
         );
+        return (paragraphs: result, errorMessage: null);
+      } on _DocumentReleasedException {
+        return (paragraphs: null, errorMessage: genericErrorMessage);
+      } on PdfEncryptedException {
+        return (paragraphs: null, errorMessage: encryptedErrorMessage);
       } catch (_) {
-        return null;
+        return (paragraphs: null, errorMessage: genericErrorMessage);
       }
     } catch (_) {
-      return null;
+      return (paragraphs: null, errorMessage: genericErrorMessage);
     }
   }
 }
@@ -203,6 +361,10 @@ class PdfService {
 // ---------------------------------------------------------------------------
 // Persistent background worker isolate
 // ---------------------------------------------------------------------------
+
+class _DocumentReleasedException implements Exception {
+  const _DocumentReleasedException();
+}
 
 class _WorkerTaskException implements Exception {
   final String message;
@@ -222,6 +384,7 @@ class _PdfIsolateWorker {
   final Isolate _isolate;
   final SendPort _sendPort;
   final ReceivePort _exitPort;
+  final ReceivePort _errorPort;
   final Set<ReceivePort> _openReplies = {};
   bool _disposed = false;
 
@@ -230,9 +393,15 @@ class _PdfIsolateWorker {
   _PdfIsolateWorker._(
     this._isolate,
     this._sendPort,
-    this._exitPort, {
+    this._exitPort,
+    this._errorPort, {
     bool initiallyDisposed = false,
-  }) : _disposed = initiallyDisposed;
+  }) : _disposed = initiallyDisposed {
+    if (initiallyDisposed) {
+      _exitPort.close();
+      _errorPort.close();
+    }
+  }
 
   void _markDisposed() {
     _disposed = true;
@@ -240,6 +409,8 @@ class _PdfIsolateWorker {
       reply.close();
     }
     _openReplies.clear();
+    _exitPort.close();
+    _errorPort.close();
   }
 
   static Future<_PdfIsolateWorker> spawn({required Duration timeout}) async {
@@ -261,7 +432,11 @@ class _PdfIsolateWorker {
         sendPortCompleter.complete(msg);
       }
     });
-    errorPort.listen((err) => failStart('PDF worker isolate error: $err'));
+    errorPort.listen((err) {
+      exited = true;
+      failStart('PDF worker isolate error: $err');
+      worker?._markDisposed();
+    });
     exitPort.listen((_) {
       exited = true;
       failStart('PDF worker exited before initialization');
@@ -278,11 +453,11 @@ class _PdfIsolateWorker {
     try {
       final sendPort = await sendPortCompleter.future.timeout(timeout);
       initPort.close();
-      errorPort.close();
       worker = _PdfIsolateWorker._(
         isolate,
         sendPort,
         exitPort,
+        errorPort,
         initiallyDisposed: exited,
       );
       return worker;
@@ -306,6 +481,9 @@ class _PdfIsolateWorker {
     try {
       final response = await reply.first;
       if (response is Map && response.containsKey('error')) {
+        if (response['errorType'] == 'encrypted') {
+          throw PdfEncryptedException(response['error'].toString());
+        }
         throw _WorkerTaskException(response['error'].toString());
       }
       return (response as Map)['result'];
@@ -347,20 +525,23 @@ class _PdfIsolateWorker {
     return (res as List).cast<String>();
   }
 
-  Future<void> release() async {
+  Future<void> release({String? filePath}) async {
     if (_disposed) return;
-    await _call({'op': 'release'});
+    await _call({'op': 'release', 'path': filePath});
+  }
+
+  Future<String?> getOpenPath() async {
+    if (_disposed) return null;
+    final res = await _call({'op': 'openPath'});
+    return res as String?;
   }
 
   void kill() {
-    if (_disposed) return;
-    _disposed = true;
-    for (final reply in _openReplies.toList()) {
-      reply.close();
+    final wasDisposed = _disposed;
+    _markDisposed();
+    if (!wasDisposed) {
+      _isolate.kill(priority: Isolate.immediate);
     }
-    _openReplies.clear();
-    _isolate.kill(priority: Isolate.immediate);
-    _exitPort.close();
   }
 }
 
@@ -371,6 +552,8 @@ void _workerEntry(SendPort mainSendPort) {
   String? openPath;
   Uint8List? openBytes;
   PdfDocument? openDoc;
+  SafePdfDocument? openSafeDoc;
+  bool safeDocParsed = false;
 
   void closeOpenDoc() {
     try {
@@ -379,6 +562,8 @@ void _workerEntry(SendPort mainSendPort) {
     openDoc = null;
     openBytes = null;
     openPath = null;
+    openSafeDoc = null;
+    safeDocParsed = false;
   }
 
   Future<Uint8List> loadBytes(String path) async {
@@ -388,6 +573,22 @@ void _workerEntry(SendPort mainSendPort) {
     openPath = path;
     openBytes = bytes;
     return bytes;
+  }
+
+  SafePdfDocument? loadSafeDoc(Uint8List bytes) {
+    if (!safeDocParsed) {
+      safeDocParsed = true;
+      openSafeDoc = SafePdfDocument.parse(bytes);
+    }
+    return openSafeDoc;
+  }
+
+  List<String> extractWithSafeDoc(Uint8List bytes, int pageIndex) {
+    final safeDoc = loadSafeDoc(bytes);
+    if (safeDoc == null) {
+      throw const PdfStreamDecodeException('Unable to parse PDF document');
+    }
+    return safeDoc.extractPageParagraphs(pageIndex);
   }
 
   Future<PdfDocument?> loadSyncfusionDoc(String path) async {
@@ -408,31 +609,75 @@ void _workerEntry(SendPort mainSendPort) {
 
     try {
       switch (op) {
+        case 'openPath':
+          reply.send({'result': openPath});
         case 'release':
-          closeOpenDoc();
+          final targetPath = message['path'] as String?;
+          if (targetPath == null || openPath == targetPath) {
+            closeOpenDoc();
+          }
           reply.send({'result': null});
         case 'pageCount':
           final path = message['path'] as String;
           final bytes = await loadBytes(path);
           final doc = await loadSyncfusionDoc(path);
-          final count = doc != null
-              ? doc.pages.count
-              : (getPageCountSafe(bytes) ?? 0);
-          reply.send({'result': count});
+          final sfCount = doc?.pages.count ?? 0;
+          final safeCount = sfCount > 0 ? sfCount : (loadSafeDoc(bytes)?.pageCount ?? 0);
+          reply.send({'result': safeCount});
         case 'outline':
           final path = message['path'] as String;
           final doc = await loadSyncfusionDoc(path);
           final outline = <List<Object>>[];
           if (doc != null && doc.pages.count > 0) {
             final lastPage = doc.pages.count - 1;
-            for (var i = 0; i < doc.bookmarks.count; i++) {
-              final bookmark = doc.bookmarks[i];
-              final destination = bookmark.destination;
-              final pageIndex = destination == null
-                  ? 0
-                  : doc.pages.indexOf(destination.page);
-              outline.add([bookmark.title, pageIndex.clamp(0, lastPage)]);
+            final visited = Set<PdfBookmarkBase>.identity();
+            const maxDepth = 16;
+            const maxOutlineItems = 2000;
+
+            void collectBookmarks(PdfBookmarkBase parent, int depth) {
+              if (depth > maxDepth || outline.length >= maxOutlineItems) return;
+              if (!visited.add(parent)) return;
+              int count;
+              try {
+                count = parent.count;
+              } catch (_) {
+                return;
+              }
+              for (var i = 0; i < count && outline.length < maxOutlineItems; i++) {
+                PdfBookmark bookmark;
+                try {
+                  bookmark = parent[i];
+                } catch (_) {
+                  continue;
+                }
+                try {
+                  final destination = bookmark.destination ??
+                      bookmark.namedDestination?.destination;
+                  if (destination != null) {
+                    final pageIndex = doc.pages.indexOf(destination.page);
+                    if (pageIndex >= 0 && pageIndex <= lastPage) {
+                      final rawTitle = bookmark.title.trim();
+                      if (rawTitle.isNotEmpty) {
+                        final title = depth > 0
+                            ? '${'  ' * depth}$rawTitle'
+                            : rawTitle;
+                        outline.add([title, pageIndex]);
+                      }
+                    }
+                  }
+                } catch (_) {
+                  // Isolate malformed individual bookmarks so the rest of
+                  // the outline still loads.
+                }
+                try {
+                  if (bookmark.count > 0) {
+                    collectBookmarks(bookmark, depth + 1);
+                  }
+                } catch (_) {}
+              }
             }
+
+            collectBookmarks(doc.bookmarks, 0);
           }
           reply.send({'result': outline});
         case 'extract':
@@ -454,23 +699,37 @@ void _workerEntry(SendPort mainSendPort) {
             }
           }
 
-          if (paragraphs == null || paragraphs.isEmpty) {
-            final safeCount = getPageCountSafe(bytes);
-            if (doc == null && safeOnly && safeCount == null) {
-              throw StateError('Unable to parse PDF document');
-            }
-            final fallback = extractPageParagraphsSafe(bytes, pageIndex);
-            if (fallback.isNotEmpty) {
-              paragraphs = fallback;
-            } else if (paragraphs == null && safeCount == null && doc == null) {
-              throw StateError('Unable to extract PDF page');
+          if (paragraphs == null) {
+            // Syncfusion was skipped, failed to open, or threw during
+            // extraction: safe extractor is authoritative and must propagate
+            // encryption / parse / stream decode errors instead of returning [].
+            paragraphs = extractWithSafeDoc(bytes, pageIndex);
+          } else if (paragraphs.isEmpty) {
+            // Syncfusion succeeded with empty text (could be a blank/scanned
+            // page, a page whose inherited resources Syncfusion missed, or a
+            // corrupt FlateDecode stream that Syncfusion silently swallowed).
+            try {
+              final fallback = extractWithSafeDoc(bytes, pageIndex);
+              if (fallback.isNotEmpty) {
+                paragraphs = fallback;
+              }
+            } on PdfStreamDecodeException catch (e) {
+              // Propagate genuine stream corruption (e.g. corrupt FlateDecode
+              // swallowed by Syncfusion); tolerate unsupported-filter-only
+              // errors since Syncfusion already decoded the page cleanly.
+              if (!e.isUnsupportedFilter) rethrow;
+            } on PdfEncryptedException {
+              // Syncfusion already decrypted this owner-restricted PDF cleanly;
+              // keep its valid empty result.
             }
           }
 
-          reply.send({'result': paragraphs ?? const <String>[]});
+          reply.send({'result': paragraphs});
         default:
           reply.send({'error': 'Unknown op: $op'});
       }
+    } on PdfEncryptedException catch (e) {
+      reply.send({'error': e.toString(), 'errorType': 'encrypted'});
     } catch (e) {
       reply.send({'error': e.toString()});
     }

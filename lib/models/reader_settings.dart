@@ -90,4 +90,34 @@ class ReaderSettings {
       customTextColorHex: customTextColorHex ?? this.customTextColorHex,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ReaderSettings &&
+        other.fontSize == fontSize &&
+        other.lineHeightMultiplier == lineHeightMultiplier &&
+        other.fontFamily == fontFamily &&
+        other.isJustified == isJustified &&
+        other.horizontalPadding == horizontalPadding &&
+        other.isContinuousScroll == isContinuousScroll &&
+        other.viewMode == viewMode &&
+        other.themePreset == themePreset &&
+        other.customBgColorHex == customBgColorHex &&
+        other.customTextColorHex == customTextColorHex;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        fontSize,
+        lineHeightMultiplier,
+        fontFamily,
+        isJustified,
+        horizontalPadding,
+        isContinuousScroll,
+        viewMode,
+        themePreset,
+        customBgColorHex,
+        customTextColorHex,
+      );
 }

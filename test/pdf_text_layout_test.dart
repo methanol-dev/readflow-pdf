@@ -173,5 +173,47 @@ void main() {
         'this line of text ends with an example that continues on the next line',
       ]);
     });
+
+    test('re-joins hyphenated Vietnamese words with diacritics across line breaks', () {
+      const text = 'Đây là một dòng văn bản rất dài nói về nghệ-\r\n'
+          'đồng thời nhấn mạnh đặc-\r\n'
+          'trưng của văn hóa truyền thống Việt Nam.';
+      expect(paragraphsFromPageText(text), [
+        'Đây là một dòng văn bản rất dài nói về nghệđồng thời nhấn mạnh đặc'
+            'trưng của văn hóa truyền thống Việt Nam.',
+      ]);
+    });
+
+    test('does not treat negative numbers or non-list leading dashes as list items', () {
+      const text = 'Nhiệt độ ngoài trời sáng nay đột ngột giảm xuống còn\r\n'
+          '-5°C khiến mặt hồ đóng băng hoàn toàn trong đêm nay.';
+      expect(paragraphsFromPageText(text), [
+        'Nhiệt độ ngoài trời sáng nay đột ngột giảm xuống còn -5°C khiến mặt hồ '
+            'đóng băng hoàn toàn trong đêm nay.',
+      ]);
+    });
+
+    test('joinLineWords guards zero or negative lineHeight without splitting runs', () {
+      const words = [
+        PdfWordBox('Tr', 72.0, 82.9),
+        PdfWordBox('ậ', 82.9, 89.3),
+        PdfWordBox('n', 89.3, 96.7),
+        PdfWordBox('chiến', 102.0, 130.5),
+      ];
+      expect(joinLineWords(words, 0), 'Trận chiến');
+      expect(joinLineWords(words, -4), 'Trận chiến');
+    });
+
+    test('merges out-of-order same-row runs by left coordinate and horizontal gap', () {
+      final paragraphs = paragraphsFromPageText(
+        'Trậnchiếncuốicùng',
+        positions: const [
+          PdfLinePosition(text: 'chiến cuối cùng', left: 103.0, right: 190.0, top: 100, height: 14),
+          PdfLinePosition(text: 'ận', left: 82.9, right: 96.7, top: 100, height: 14),
+          PdfLinePosition(text: 'Tr', left: 72.0, right: 82.9, top: 100, height: 14),
+        ],
+      );
+      expect(paragraphs, ['Trận chiến cuối cùng']);
+    });
   });
 }

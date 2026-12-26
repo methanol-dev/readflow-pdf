@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-ReadFlow is a Flutter app (Android + iOS only, package name `readflow`, Android app id `com.doctruyen.readflow`) for reading PDF books as reflowed text and listening to them via text-to-speech. The target content and all user-facing strings are Vietnamese, hardcoded in the widgets (no i18n layer). The README is still the default Flutter template.
+ReadFlow is a Flutter app (Android + iOS only, package name `readflow`, Android app id `com.doctruyen.readflow`) for reading PDF books as reflowed text and listening to them via text-to-speech. The target content and all user-facing strings are Vietnamese, hardcoded in the widgets (no i18n layer). `README.md` documents features, tech stack, Syncfusion licensing notes, and installation instructions.
 
 ## Commands
 
@@ -17,11 +17,11 @@ flutter test test/widget_test.dart --plain-name "Book model"   # run a single te
 flutter build apk               # Android release build
 ```
 
-`analysis_options.yaml` sets `deprecated_member_use: ignore`, so deprecated API usage will not show up in `flutter analyze`.
+`analysis_options.yaml` sets `deprecated_member_use: ignore` because Flutter 3.47+ deprecates `package:flutter/material.dart` in favor of `package:material_ui/material_ui.dart`; keep in mind this also suppresses other deprecation infos until imports are migrated.
 
 Flutter may not be on `PATH`; the SDK location is in `android/local.properties` (`flutter.sdk`), so call `<flutter.sdk>\bin\flutter.bat` directly if `flutter` is not found.
 
-Tests are pure unit tests: `test/widget_test.dart` (despite its name, only the `Book` and `ReaderSettings` models) and `test/pdf_text_layout_test.dart`. There are no widget tests and nothing that covers the services, which depend on platform plugins (sqflite, flutter_tts, shared_preferences).
+Tests include model/layout unit tests (`test/widget_test.dart`, `test/pdf_text_layout_test.dart`), PDF safe extractor / `PdfService` worker isolate / `ReaderScreen` widget resilience tests (`test/pdf_extraction_test.dart`), plus service/TTS/settings/path tests.
 
 ## Architecture
 
@@ -63,9 +63,9 @@ The paragraph is the unit shared across the app: the reader renders one widget p
 
 ### Persistence
 
-- `DatabaseHelper` (sqflite, `readflow.db`) has three tables: `books`, `bookmarks`, `page_cache`. The schema is at `version: 2`; version 2 only clears `page_cache`. Any schema change needs a version bump and a step in `_upgradeDB`. Foreign keys declare `ON DELETE CASCADE`, but `PRAGMA foreign_keys` is never enabled, which is why `deleteBook` deletes child rows manually.
+- `DatabaseHelper` (sqflite, `readflow.db`) has three tables: `books`, `bookmarks`, `page_cache`. The schema is at `version: 4` with `PRAGMA foreign_keys = ON` enabled in `onConfigure` (and `deleteBook` runs inside a transaction). Any schema change needs a version bump and a step in `_upgradeDB`.
 - `SettingsService` stores `ReaderSettings` in `shared_preferences`, writing only the fields that changed. Preset colors live on the `ReaderThemePreset` enum itself. Enums (`FontFamilyType`, `ViewMode`, `ReaderThemePreset`) are persisted by index, so reordering or inserting enum values in the middle changes the meaning of saved settings.
-- Books reference the PDF by the absolute path returned from `file_picker`; the file is not copied into app storage.
+- Imported PDFs are copied into app-private storage (`ApplicationDocumentsDirectory/books/`) and persisted as relative paths in SQLite (DB v4), then resolved at runtime so iOS sandbox container UUID changes do not break previously imported books.
 
 ### Reader UI
 

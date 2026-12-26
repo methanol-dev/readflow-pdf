@@ -8,13 +8,37 @@ on:
     branches: [ main, v3-flutter ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  FLUTTER_VERSION: '3.50.1'
+
 jobs:
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve_version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: resolve_version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            PUBSPEC_VER="$(awk -F': *' '/^version:/{print $2; exit}' pubspec.yaml | tr -d '\r' | cut -d'+' -f1)"
+            VERSION="v${PUBSPEC_VER}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -25,26 +49,55 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: 'stable'
           cache: true
 
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Run static analysis
+        run: flutter analyze
+
       - name: Run unit tests
         run: flutter test
 
+      - name: Configure Android Release Signing (optional)
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${GITHUB_WORKSPACE}/android/release-keystore.jks"
+            echo "ANDROID_KEYSTORE_PATH=${GITHUB_WORKSPACE}/android/release-keystore.jks" >> "$GITHUB_ENV"
+            echo "Configured Android release keystore from GitHub Secrets."
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not fully configured; falling back to debug signing."
+          fi
+
       - name: Build Android Release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release
 
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${GITHUB_WORKSPACE}/android/release-keystore.jks"
+
       - name: Copy and rename APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk ReadFlow-v3.0.0-Android.apk
+        run: cp build/app/outputs/flutter-apk/app-release.apk "ReadFlow-${{ steps.resolve_version.outputs.version }}-Android.apk"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ReadFlow-v3.0.0-Android-APK
-          path: ReadFlow-v3.0.0-Android.apk
+          name: ReadFlow-${{ steps.resolve_version.outputs.version }}-Android-APK
+          path: ReadFlow-${{ steps.resolve_version.outputs.version }}-Android.apk
 
   build-ios:
     name: Build iOS IPA (No-Codesign for Sideloading)
@@ -53,9 +106,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve release version
+        id: resolve_version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            PUBSPEC_VER="$(awk -F': *' '/^version:/{print $2; exit}' pubspec.yaml | tr -d '\r' | cut -d'+' -f1)"
+            VERSION="v${PUBSPEC_VER}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: 'stable'
           cache: true
 
@@ -69,13 +135,13 @@ jobs:
         run: |
           mkdir -p Payload
           cp -r build/ios/iphoneos/Runner.app Payload/
-          zip -r ReadFlow-v3.0.0-iOS.ipa Payload
+          zip -r "ReadFlow-${{ steps.resolve_version.outputs.version }}-iOS.ipa" Payload
 
       - name: Upload iOS IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ReadFlow-v3.0.0-iOS-IPA
-          path: ReadFlow-v3.0.0-iOS.ipa
+          name: ReadFlow-${{ steps.resolve_version.outputs.version }}-iOS-IPA
+          path: ReadFlow-${{ steps.resolve_version.outputs.version }}-iOS.ipa
 
   publish-release:
     name: Publish GitHub Release (on tag)
@@ -88,25 +154,25 @@ jobs:
       - name: Download Android Artifact
         uses: actions/download-artifact@v4
         with:
-          name: ReadFlow-v3.0.0-Android-APK
+          name: ReadFlow-${{ needs.build-android.outputs.version }}-Android-APK
 
       - name: Download iOS Artifact
         uses: actions/download-artifact@v4
         with:
-          name: ReadFlow-v3.0.0-iOS-IPA
+          name: ReadFlow-${{ needs.build-android.outputs.version }}-iOS-IPA
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ReadFlow-v3.0.0-Android.apk
-            ReadFlow-v3.0.0-iOS.ipa
-          name: ReadFlow ${{ github.ref_name }} - Multiplatform (Android & iOS)
+            ReadFlow-${{ needs.build-android.outputs.version }}-Android.apk
+            ReadFlow-${{ needs.build-android.outputs.version }}-iOS.ipa
+          name: ReadFlow ${{ needs.build-android.outputs.version }} - Multiplatform (Android & iOS)
           body: |
-            ## 📱 ReadFlow ${{ github.ref_name }} (Flutter Multiplatform)
+            ## 📱 ReadFlow ${{ needs.build-android.outputs.version }} (Flutter Multiplatform)
             Phiên bản đa nền tảng hoàn toàn mới hỗ trợ cả Android và iOS:
-            - **Android (`.apk`)**: Tải `ReadFlow-v3.0.0-Android.apk` và cài đặt trực tiếp.
-            - **iOS (`.ipa`)**: Tải `ReadFlow-v3.0.0-iOS.ipa` và cài đặt lên iPhone bằng Sideloadly hoặc AltStore.
+            - **Android (`.apk`)**: Tải `ReadFlow-${{ needs.build-android.outputs.version }}-Android.apk` và cài đặt trực tiếp.
+            - **iOS (`.ipa`)**: Tải `ReadFlow-${{ needs.build-android.outputs.version }}-iOS.ipa` và cài đặt lên iPhone bằng Sideloadly hoặc AltStore.
           draft: false
           prerelease: false
           overwrite_files: true

@@ -3,6 +3,7 @@ import '../../services/tts_service.dart';
 
 class TtsPlayerBar extends StatelessWidget {
   final TtsState state;
+  final int? bookId;
   final VoidCallback onTogglePlay;
   final VoidCallback onPrevious;
   final VoidCallback onNext;
@@ -12,6 +13,7 @@ class TtsPlayerBar extends StatelessWidget {
   const TtsPlayerBar({
     super.key,
     required this.state,
+    this.bookId,
     required this.onTogglePlay,
     required this.onPrevious,
     required this.onNext,
@@ -21,11 +23,15 @@ class TtsPlayerBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!state.isPlaying && !state.isPaused) {
+    if (!state.isActive || (bookId != null && state.bookId != bookId)) {
       return const SizedBox.shrink();
     }
 
     final theme = Theme.of(context);
+    final safePage = state.currentPage < 0 ? 0 : state.currentPage;
+    final safeParagraph =
+        state.currentParagraphIndex < 0 ? 0 : state.currentParagraphIndex;
+    final canPrevious = safePage > 0 || safeParagraph > 0;
 
     return SafeArea(
       top: false,
@@ -52,12 +58,14 @@ class TtsPlayerBar extends StatelessWidget {
                 Icon(
                   Icons.headphones_rounded,
                   size: 20,
-                  color: state.isPlaying ? theme.colorScheme.primary : Colors.grey,
+                  color: state.isPlaying
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurfaceVariant,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Trang ${state.currentPage + 1} • Đoạn ${state.currentParagraphIndex + 1}',
+                    'Trang ${safePage + 1} • Đoạn ${safeParagraph + 1}',
                     style: theme.textTheme.labelMedium?.copyWith(
                       fontWeight: FontWeight.bold,
                       color: theme.colorScheme.primary,
@@ -79,11 +87,18 @@ class TtsPlayerBar extends StatelessWidget {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Icon(Icons.speed_rounded, size: 14),
+                        Icon(
+                          Icons.speed_rounded,
+                          size: 14,
+                          color: theme.colorScheme.onPrimaryContainer,
+                        ),
                         const SizedBox(width: 4),
                         Text(
                           '${state.speechRate}x',
-                          style: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.bold),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: theme.colorScheme.onPrimaryContainer,
+                          ),
                         ),
                       ],
                     ),
@@ -131,7 +146,7 @@ class TtsPlayerBar extends StatelessWidget {
                 IconButton(
                   icon: const Icon(Icons.skip_previous_rounded),
                   iconSize: 28,
-                  onPressed: onPrevious,
+                  onPressed: canPrevious ? onPrevious : null,
                   tooltip: 'Đoạn trước',
                 ),
                 const SizedBox(width: 16),
